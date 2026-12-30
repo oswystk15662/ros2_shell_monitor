@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ROS 2 · Shell Monitor</title>
+<style>
+*{box-sizing:border-box}body{background:#091219;color:#e7f2f7;font:15px/1.55 system-ui;margin:0 auto;padding:20px;max-width:1100px}
+header,summary{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+h1{font-size:23px;margin:0}h2{font-size:14px;letter-spacing:.08em;color:#9bb8ce;margin:22px 0 8px}
+section,details{background:#11212e;border:1px solid #284153;border-radius:14px;margin:9px 0;padding:14px;overflow:auto}
+table{width:100%;border-spacing:5px}th,td{text-align:center;padding:10px 5px;border-radius:7px;font-size:14px}th:first-child{text-align:left}
+td{background:#492c28;color:#ffb294;font-weight:700}td.ok{background:#113e39;color:#77f1c5}td.idle{background:#1d3040;color:#abcdde}
+.good{color:#77f1c5}.warn{color:#ffbc87}small{color:#a3bcd0;font-size:13px}
+summary{cursor:pointer}summary b{font-size:18px}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.65 monospace;margin:8px 0}
+input,button{padding:10px;border:0;border-radius:6px}button{cursor:pointer;background:#77f1c5}
+@media(max-width:600px){body{padding:10px}th,td{font-size:12px;padding:9px 3px}section{padding:6px}}
+</style>
+<header><h1>ROS 2 · Shell Monitor</h1><b id="status">接続中</b></header>
+<form hidden><input type="password" placeholder="ROSNET_KEY" required> <button>接続</button></form>
+<main></main>
+<script>
+const $=s=>document.querySelector(s)
+const esc=v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+const main=$('main'), banner=$('#status'), form=$('form')
+let key='', busy=false
+form.onsubmit=e=>{e.preventDefault();key=$('input').value;refresh()}
+function draw({shells,links,events}){
+  const count=shells.filter(x=>x.online).length
+  const bad=links.filter(x=>x[2]!=='OK').length
+  banner.className=bad||count<shells.length?'warn':'good'
+  banner.textContent=count+'/'+shells.length+' online · '+bad+' 経路未確認 · '+new Date().toLocaleTimeString()
+  const open=new Set([...document.querySelectorAll('details[open]')].map(x=>x.id))
+  const scroll=$('section')?.scrollLeft||0
+  const rows=shells.map(a=>'<tr><th>'+esc(a.name)+'</th>'+shells.map(b=>{
+    const state=links.find(([s,t])=>s===a.name&&t===b.name)?.[2]||'—'
+    return '<td class="'+(state==='OK'?'ok':['UNKNOWN','—'].includes(state)?'idle':'')+'">'+esc(state)+'</td>'
+  }).join('')+'</tr>')
+  const cards=shells.map(d=>{
+    const title=esc(d.name)
+    if(!d.online)return '<section><b>'+title+'</b> · '+(d.host?'OFFLINE':'WAIT')+'</section>'
+    const routes=Object.entries(d.routes).map(([ip,r])=>ip+' ← '+(r?
+      (r.prefsrc||'?')+' / '+r.dev+' / '+(r.gateway||'direct'):'経路取得失敗'))
+    const config=Object.entries(d.env).map(([k,v])=>k+' = '+(v||'—'))
+    const extra=['host '+d.host+' · HTTP source '+d.ip,'parent PID '+d.shell+' · probe PID '+d.pid+' · pane '+(d.pane??'—'),
+      ...config,'','IPv4 / mask',...d.addresses,'','OS route get (宛先 ← 送信元 / IF / GW)',...routes,
+      'main routes / rules',JSON.stringify(d.table,null,2),JSON.stringify(d.rules,null,2),
+      'Probe publishers: '+d.publishers.join(', '),'Nodes: '+d.nodes?.join(', '),'Topics: '+d.topics?.join(', ')]
+    return '<details id="s_'+title+'" '+(open.has('s_'+d.name)?'open':'')+'><summary><b>▸ '+title+
+      '</b><span>Domain '+esc(d.domain)+' · '+esc(d.rmw)+'</span><small>'+esc(d.addresses.find(x=>!x.startsWith('lo '))||d.ip)+'</small>'+
+      (d.error?'<span class="warn">'+esc(d.error)+'</span>':'')+'</summary><pre>'+esc(extra.join('\n'))+'</pre></details>'
+  })
+  const diff=new Set(shells.filter(d=>d.online).map(d=>d.rmw)).size>1
+  main.innerHTML='<h2>送信 ↓ ／ 受信 →　·　2 Hz BEST EFFORT</h2><section><table><tr><th>TX ＼ RX</th>'+
+    shells.map(d=>'<th>'+esc(d.name)+'</th>').join('')+'</tr>'+rows.join('')+'</table></section>'+
+    '<small>DOMAIN　ドメイン相違　／　NO DISCOVERY　送信者が見えない　／　NO RX　発見済み・受信なし　／　UNKNOWN　報告なし</small>'+
+    (diff?'<div class="warn">RMW が異なります。通信の成否は受信結果で確認してください。</div>':'')+
+    '<h2>シェルを選択して設定と経路を表示</h2>'+cards.join('')+'<h2>状態変化 · 最新40件</h2><section><pre>'+esc(events.join('\n'))+'</pre></section>'
+  $('section').scrollLeft=scroll
+}
+async function refresh(){
+  if(busy)return
+  busy=true
+  try{
+    const r=await fetch('/state',{headers:{'X-Key':key},signal:AbortSignal.timeout(3000)})
+    form.hidden=r.status!==403
+    if(!r.ok)throw Error()
+    draw(await r.json())
+  }catch{
+    main.replaceChildren()
+    banner.className='warn'
+    banner.textContent=form.hidden?'監視サーバー応答なし':'キーを確認してください'
+  }finally{busy=false}
+}
+refresh()
+setInterval(refresh,1000)
+</script>
+</html>

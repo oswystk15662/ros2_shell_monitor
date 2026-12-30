@@ -1,0 +1,18 @@
+layout {
+    pane split_direction="vertical" {
+        pane name="Dashboard" command="bash" {
+            args "demo.sh" "dashboard"
+        }
+        pane name="Ground" command="bash" {
+            args "demo.sh" "ground"
+        }
+    }
+    pane split_direction="vertical" {
+        pane name="AGX" command="bash" {
+            args "demo.sh" "agx"
+        }
+        pane name="MiniPC" command="bash" {
+            args "demo.sh" "mini" "82" "rmw_fastrtps_cpp"
+        }
+    }
+}
