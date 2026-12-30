@@ -406,7 +406,12 @@ def managed_report(name, d):
         for other, host in managed.items():
             if other == name:
                 continue
-            peer = reports[other].get("ssh_server") if host else d.get("ssh_client", "127.0.0.1")
+            if other in probe_ips:
+                peer = probe_ips[other]
+                if peer not in reports[other].get("ips", []):
+                    continue
+            else:
+                peer = reports[other].get("ssh_server") if host else d.get("ssh_client", "127.0.0.1")
             try:
                 ip = ipaddress.IPv4Address(str(peer))
             except ValueError:
@@ -483,6 +488,10 @@ if __name__ == "__main__":
     board.add_argument("--local", metavar="NAME[:PID]", help="launch locally with shell or PID settings")
     board.add_argument("--ssh", action="append", default=[], metavar="NAME=[USER@]HOST[:PID]",
                        help="launch over SSH using a running ROS process (repeatable)")
+    board.add_argument("--ssh-init", metavar="BASH",
+                       help="run Bash setup on each SSH connection instead of inheriting a ROS PID")
+    board.add_argument("--probe-ip", action="append", default=[], metavar="NAME=IP",
+                       help="test this managed shell's IPv4 instead of its SSH address")
     board.add_argument("--bind", type=ipaddress.IPv4Address, default="127.0.0.1")
     board.add_argument("--history", type=Path)
     mesh = board.add_mutually_exclusive_group()
@@ -508,10 +517,14 @@ if __name__ == "__main__":
             observations = {}
             stop = threading.Event()
             tasks = []
+            if args.ssh_init is not None and (not args.ssh or not args.ssh_init.strip()):
+                parser.error("--ssh-init requires --ssh and a nonempty setup")
             if args.ssh or args.local:
                 from ssh_launch import manage, target
                 try:
                     launches = [target(value) for value in args.ssh]
+                    if args.ssh_init and any(pid for _, _, pid in launches):
+                        parser.error("--ssh-init cannot be combined with an SSH PID")
                     if args.local:
                         name, _, pid = args.local.partition(":")
                         if ":" in args.local and not re.fullmatch("[1-9][0-9]*", pid):
@@ -525,7 +538,17 @@ if __name__ == "__main__":
                     reports.setdefault(name, dict(name=name))
                     managed[name] = host
                     tasks.append(threading.Thread(target=manage, daemon=True,
-                        args=(name, host, pid, ENV, managed_report, managed_failure, stop)))
+                        args=(name, host, pid, ENV, managed_report, managed_failure, stop, args.ssh_init)))
+            probe_ips = {}
+            for entry in args.probe_ip:
+                name, _, address = entry.partition("=")
+                try:
+                    ip = ipaddress.IPv4Address(address)
+                except ValueError:
+                    parser.error("--probe-ip expects NAME=IPv4")
+                if name not in managed or name in probe_ips or ip.is_multicast or ip.is_unspecified or int(ip) == 0xffffffff:
+                    parser.error("--probe-ip requires a unique managed name and a unicast address")
+                probe_ips[name] = str(ip)
             if not reports:
                 parser.error("specify a shell name, --local or --ssh")
             if args.deco_demo:

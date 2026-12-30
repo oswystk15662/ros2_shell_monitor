@@ -6,6 +6,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.request import urlopen
 
@@ -76,3 +77,31 @@ finally:
     if source.poll() is None:
         source.kill()
         source.wait()
+
+# Exercise the real bootstrap without requiring an SSH server or an AGX.
+with tempfile.TemporaryDirectory() as tmp:
+    ssh = Path(tmp) / 'ssh'
+    ssh.write_text('#!/bin/bash\nexport SSH_CONNECTION="192.0.2.1 1234 127.0.0.1 22"\nexec bash -c "${!#}"\n')
+    ssh.chmod(0o700)
+    launch = ["--local", "ground", "--ssh", "agx=boat", "--port", str(port),
+              "--ssh-init", "export ROS_DOMAIN_ID='96'",
+              "--probe-ip", "ground=127.0.0.1", "--probe-ip", "agx=127.0.0.1"]
+    dashboard = subprocess.Popen([sys.executable, "-B", "monitor.py", "dashboard", *launch],
+                                 env=dict(env, PATH=tmp + os.pathsep + env["PATH"]))
+    try:
+        def ready(state):
+            return len(state["links"]) == 2 and all(
+                link[2] == "OK" and link[3][3] == "RX" and link[4] == "127.0.0.1"
+                for link in state["links"])
+
+        state = wait_for(ready)
+        remote = next(s for s in state["shells"] if s["name"] == "agx")
+        assert remote["source_pid"] is None and remote["domain"] == "96"
+        assert remote["shell"] == dashboard.pid
+        os.kill(remote["pid"], signal.SIGTERM)
+        wait_for(lambda s: ready(s) and any(d["name"] == "agx" and d["pid"] != remote["pid"]
+                                            for d in s["shells"]))
+        print("PASS SSH setup, explicit LAN targets and recovery without a source PID")
+    finally:
+        dashboard.send_signal(signal.SIGINT)
+        dashboard.wait(timeout=8)

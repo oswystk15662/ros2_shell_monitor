@@ -16,15 +16,21 @@ def target(value):
     return match.groups()
 
 
-def manage(name, host, pid, keys, handle, failure, stop):
+def manage(name, host, pid, keys, handle, failure, stop, ssh_init=None):
     root = Path(__file__).parent
     bootstrap = (root / "ros_environment.py").read_text()
     source = json.dumps((root / "monitor.py").read_text()).encode() + b"\n"
+    if host and ssh_init:
+        pid = "shell"
     args = ["-Bu", "-c", bootstrap, name, pid or "", ",".join(keys)]
     if host:
+        remote = shlex.join(["/usr/bin/python3", *args])
+        if ssh_init:
+            remote = shlex.join(["bash", "-ec", ssh_init + '\nexec "$@"', "rosnet",
+                                 "/usr/bin/python3", *args])
         command = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
                    "-oConnectTimeout=6", "-oServerAliveInterval=5", "-oServerAliveCountMax=2",
-                   "-oClearAllForwardings=yes", "-oForwardAgent=no", "-x", host, shlex.join(["/usr/bin/python3", *args])]
+                   "-oClearAllForwardings=yes", "-oForwardAgent=no", "-x", host, remote]
     else:
         command = [sys.executable, *args]
     while not stop.is_set():

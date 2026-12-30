@@ -74,9 +74,29 @@ python3 monitor.py dashboard --local ground:1234 \
 - 状態報告には SSH を使い、HTTP サーバーは初期設定で Ground の localhost だけで待ち受ける。
   UDP 試験と ROS 2 は端末間で直接通信する。管理対象間の試験先は SSH_CONNECTION の
   IPv4 から求める。踏み台、NAT、IPv6、ROS 用の別 NIC では L1〜L4 が未計測になったり、
-  想定外の経路を示したりする。特定の IPv4 を試す場合は下記の手動方式を使う。
+  想定外の経路を示したりする。試験する IPv4 は下記の `--probe-ip` で指定できる。
   Quest で閲覧する場合は Ground 側だけ ROSNET_KEY を設定し、dashboard に
   `--bind <GroundのLANアドレス>` を追加する。
+
+### SSH の再接続時に試験用 probe を作り直す
+
+試験用ノードを SSH セッション内で起動し、その PID を監視していると、
+SSH 切断でノードが終了した場合に同じ PID で復旧できない。
+`--ssh-init` は接続のたびに指定した Bash コマンドを SSH 先で実行し、その環境で直接 probe を起動する。
+既存ノードの PID 指定とは併用できない。全 SSH 先に同じ設定が適用されるため、
+自分で確認した初期化処理だけを指定し、秘密情報は含めない。
+
+```bash
+# Ground の ROS 環境を読み込んでから実行。ホスト名と IP は構成に合わせる。
+export ROS_DOMAIN_ID=93
+python3 monitor.py dashboard --local ground --ssh agx=robot@boat \
+  --ssh-init 'source /opt/ros/jazzy/setup.bash; export ROS_DOMAIN_ID=93' \
+  --probe-ip ground=192.168.1.1 --probe-ip agx=192.168.1.5
+```
+
+`--probe-ip NAME=IPv4` は、他の probe が NAME 宛ての経路と UDP を試験するときの宛先を指定する。
+指定先にその IPv4 がない間は試験先から外す。SSH の接続先や DDS の NIC 設定は変更しない。
+SSH の再接続で probe の PID が変わった場合、再接続後の OK 表示から切断中の DDS 受信継続は判定できない。
 
 ## 1台で試す
 
