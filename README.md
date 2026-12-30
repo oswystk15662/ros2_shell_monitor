@@ -12,8 +12,11 @@ Zellij の外の端末で実行する。既に同じ名前のセッションが�
 
 ```bash
 cd ~/ros2_shell_monitor
-zellij -s rosnet --layout "$PWD/demo.kdl"
+zellij -s rosnet --new-session-with-layout "$PWD/demo.kdl"
 ```
+
+Zellij 0.43.1 では `-s` と `--layout` の併用は既存セッションへのタブ追加になる。
+起動済みのセッションに戻る場合は `zellij attach rosnet` を使う。
 
 ブラウザで http://127.0.0.1:8765/ を開き、探索に数秒待つ。
 4ペインでサーバー、ground、agx、mini が起動する。
