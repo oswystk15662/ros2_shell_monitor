@@ -25,6 +25,23 @@ ROS_STATIC_PEERS ROS_LOCALHOST_ONLY CYCLONEDDS_URI FASTDDS_DEFAULT_PROFILES_FILE
 FASTRTPS_DEFAULT_PROFILES_FILE ROS_DISCOVERY_SERVER RMW_FASTRTPS_USE_QOS_FROM_XML""".split()
 
 
+def carrier(dev):
+    if not Path("/sys/class/net", dev, "device").exists():
+        return "N/A"
+    try:
+        output = subprocess.check_output(["ethtool", dev], text=True, timeout=0.5,
+                                         env=dict(os.environ, LC_ALL="C"), stderr=subprocess.DEVNULL)
+        match = re.search(r"Link detected: (yes|no)", output)
+        if match:
+            return "UP" if match[1] == "yes" else "DOWN"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        return {"0": "DOWN", "1": "UP"}.get(Path("/sys/class/net", dev, "carrier").read_text().strip(), "?")
+    except OSError:
+        return "?"
+
+
 def network(peers):
     def ip(*args):
         try:
@@ -34,15 +51,28 @@ def network(peers):
             return []
 
     addresses = []
+    ips = []
+    noarp = set()
     for link in ip("addr"):
+        if "NOARP" in link["flags"]:
+            noarp.add(link["ifname"])
         for addr in link["addr_info"]:
+            ips.append(addr["local"])
             interface = ipaddress.IPv4Interface(f"{addr['local']}/{addr['prefixlen']}")
             addresses.append(f"{link['ifname']} {link['operstate']}  {interface}  {interface.netmask}")
     routes = {}
+    paths = {}
+    neighbours = {(n["dev"], n["dst"]): n.get("state", ["?"])[0] for n in ip("neigh")}
     for peer in peers:
         result = ip("route", "get", str(peer))
         routes[str(peer)] = result[0] if result else None
-    return dict(addresses=addresses, routes=routes, table=ip("route", "show", "table", "main"),
+        if result and "dev" in result[0]:
+            route = result[0]
+            dev = route["dev"]
+            hop = route.get("gateway", str(peer))
+            neighbour = "N/A" if dev == "lo" or dev in noarp else neighbours.get((dev, hop), "?")
+            paths[str(peer)] = [carrier(dev), neighbour, dev]
+    return dict(ips=ips, paths=paths, addresses=addresses, routes=routes, table=ip("route", "show", "table", "main"),
                 rules=ip("rule"))
 
 
@@ -60,26 +90,46 @@ def probe(args):
                 shell=os.getppid(), pane=os.getenv("ZELLIJ_PANE_ID"), env=env,
                 domain=env["ROS_DOMAIN_ID"] or "0", rmw=env["RMW_IMPLEMENTATION"] or "default",
                 rx=[], publishers=[], error="ROS starting")
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.bind(("127.0.0.1" if args.server.is_loopback else "0.0.0.0", 0))
+    udp.setblocking(False)
+    info.update(port=udp.getsockname()[1], token=secrets.token_hex(16))
     stop = threading.Event()
     url = f"http://{args.server}:{args.port}/report"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def send():
         online = None
+        received = {}
         while not stop.is_set():
             info.update(network(args.peer))
-            snapshot = info.copy()
+            now = time.monotonic()
+            received = {k: t for k, t in received.items() if now - t < 3}
+            for _ in range(256):
+                try:
+                    packet = udp.recv(64)
+                except BlockingIOError:
+                    break
+                if re.fullmatch(rb"rosnet:[0-9a-f]{32}", packet):
+                    received[packet[7:].decode()] = now
+            snapshot = dict(info, udp=list(received))
             if not snapshot["error"] and time.monotonic() - snapshot.pop("tick", 0) > TIMEOUT:
                 snapshot["error"] = "ROS timer stalled"
             request = urllib.request.Request(url, json.dumps(snapshot).encode(),
                                              {"Content-Type": "application/json", "X-Key": KEY})
             try:
                 with opener.open(request, timeout=1) as response:
-                    response.read()
+                    targets = json.load(response)
+                for ip, port in targets:
+                    if ip in snapshot["routes"] and type(port) is int and 1024 <= port <= 65535:
+                        try:
+                            udp.sendto(("rosnet:" + info["token"]).encode(), (ip, port))
+                        except OSError:
+                            pass
                 if not online:
                     print(f"{args.name} reporting to {url}", flush=True)
                 online = True
-            except OSError as exc:
+            except (OSError, ValueError, TypeError) as exc:
                 if online is not False:
                     print(exc, file=sys.stderr)
                 online = False
@@ -89,19 +139,20 @@ def probe(args):
     seen = {}
     try:
         rclpy.init(args=[])
-        node = rclpy.create_node("shell_probe_" + args.name)
+        identity = args.name + "_" + info["token"]
+        node = rclpy.create_node("shell_probe_" + identity)
         pub = node.create_publisher(String, TOPIC, qos_profile_sensor_data)
         info.update(domain=str(node.context.get_domain_id()), rmw=get_rmw_implementation_identifier(),
                     tick=time.monotonic(), error="")
 
         def receive(msg):
-            if msg.data != args.name and NAME.fullmatch(msg.data):
+            if msg.data != identity and re.fullmatch(r"[A-Za-z0-9_]{1,24}_[0-9a-f]{32}", msg.data):
                 seen[msg.data] = time.monotonic()
 
         node.create_subscription(String, TOPIC, receive, qos_profile_sensor_data)
 
         def tick():
-            pub.publish(String(data=args.name))
+            pub.publish(String(data=identity))
             now = time.monotonic()
             for peer in list(seen):
                 if now - seen[peer] >= 2.5:
@@ -126,18 +177,48 @@ def probe(args):
         rclpy.try_shutdown()
 
 
+def observed(a, b, field):
+    identity = a["name"] + "_" + a["token"] if a.get("token") else a["name"]
+    return identity in b[field]
+
+
 def diagnose(a, b):
     if not a["online"] or not b["online"]:
         return "UNKNOWN"
     if a["error"] or b["error"]:
         return "ROS ERROR"
-    if a["name"] in b["rx"]:
+    if observed(a, b, "rx"):
         return "OK"
     if a["domain"] != b["domain"]:
         return "DOMAIN"
-    if a["name"] not in b["publishers"]:
+    if not observed(a, b, "publishers"):
         return "NO DISCOVERY"
     return "NO RX"
+
+
+def destination(a, b):
+    # Match only explicitly configured addresses owned by the receiving probe.
+    for ip in a.get("routes", {}):
+        if ip not in b.get("ips", []):
+            continue
+        if ip.startswith("127.") and (a.get("ip") != b.get("ip") or a.get("host") != b.get("host")):
+            continue
+        return ip
+
+
+def layers(a, b):
+    values = ["?"] * 6
+    if not a["online"] or not b["online"]:
+        return values
+    ip = destination(a, b)
+    if ip:
+        values[:3] = a.get("paths", {}).get(ip, ["?", "?", "NO ROUTE"])
+        if a.get("token") and b.get("port"):
+            values[3] = "RX" if a["token"] in b.get("udp", []) else "NO RX"
+    if not a["error"] and not b["error"]:
+        values[4] = "FOUND" if observed(a, b, "publishers") else "NOT FOUND"
+        values[5] = "RX" if observed(a, b, "rx") else "NO RX"
+    return values
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -170,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     pair = (a["name"], b["name"])
                     status = diagnose(a, b)
-                    links.append([*pair, status])
+                    links.append([*pair, status, layers(a, b), destination(a, b)])
                     if last.get(pair) != status:
                         events.appendleft(f"{time.strftime('%T')}  {pair[0]} → {pair[1]}  {status}")
                         last[pair] = status
@@ -196,11 +277,28 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
             if not isinstance(d.get("env"), dict) or not isinstance(d.get("routes"), dict):
                 raise ValueError
+            if not all(isinstance(d.get(k, []), list) for k in ("ips", "udp")):
+                raise ValueError
+            if "token" in d and not re.fullmatch("[0-9a-f]{32}", d["token"]):
+                raise ValueError
+            if "port" in d and (type(d["port"]) is not int or not 1024 <= d["port"] <= 65535):
+                raise ValueError
+            if not isinstance(d.get("paths", {}), dict) or not all(
+                    isinstance(path, list) and len(path) == 3 and all(isinstance(v, str) for v in path)
+                    for path in d.get("paths", {}).values()):
+                raise ValueError
         except (ValueError, TypeError, RecursionError):
             return self.send_error(400)
         with lock:
             reports[d["name"]] = dict(d, stamp=time.monotonic(), ip=self.client_address[0])
-        self.reply(b"ok", "text/plain")
+            targets = []
+            for peer in reports.values():
+                if peer["name"] == d["name"] or not peer.get("port"):
+                    continue
+                ip = destination(reports[d["name"]], peer)
+                if ip and time.monotonic() - peer["stamp"] < TIMEOUT:
+                    targets.append((ip, peer["port"]))
+        self.reply(json.dumps(targets).encode(), "application/json")
 
 
 def label(value):

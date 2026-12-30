@@ -9,7 +9,12 @@ header,summary{display:flex;align-items:center;justify-content:space-between;gap
 h1{font-size:23px;margin:0}h2{font-size:14px;letter-spacing:.08em;color:#9bb8ce;margin:22px 0 8px}
 section,details{background:#11212e;border:1px solid #284153;border-radius:14px;margin:9px 0;padding:14px;overflow:auto}
 table{width:100%;border-spacing:5px}th,td{text-align:center;padding:10px 5px;border-radius:7px;font-size:14px}th:first-child{text-align:left}
-td{background:#492c28;color:#ffb294;font-weight:700}td.ok{background:#113e39;color:#77f1c5}td.idle{background:#1d3040;color:#abcdde}
+td{background:#192f40;vertical-align:top;min-width:145px}td.idle{vertical-align:middle;color:#7896ac}
+.layer{display:flex;justify-content:space-between;align-items:center;gap:6px;padding:3px 6px;color:#bed3e3;font-size:13px}
+.layer b{font:600 12px monospace;background:#243f53;border-radius:5px;padding:2px 6px;white-space:nowrap}
+.layer .ok{color:#77f1c5;background:#113e39}.layer .bad{color:#ffb294;background:#492c28}
+td>small{display:block;border-top:1px solid #365268;margin:5px;padding-top:5px;font:12px monospace}
+th:first-child{position:sticky;left:0;background:#11212e}
 .good{color:#77f1c5}.warn{color:#ffbc87}small{color:#a3bcd0;font-size:13px}
 summary{cursor:pointer}summary b{font-size:18px}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.65 monospace;margin:8px 0}
 input,button{padding:10px;border:0;border-radius:6px}button{cursor:pointer;background:#77f1c5}
@@ -24,16 +29,30 @@ const esc=v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll
 const main=$('main'), banner=$('#status'), form=$('form')
 let key='', busy=false
 form.onsubmit=e=>{e.preventDefault();key=$('input').value;refresh()}
+function cell(link){
+  if(!link)return '<td class="idle">—</td>'
+  const [,,status,values,ip]=link
+  if(!values)return '<td>'+esc(status)+'<br>サーバーとprobeを再起動</td>'
+  const labels=['L1 Link','L2 Neigh','L3 Route','L4 UDP','DDS','ROS 2']
+  const lines=labels.map((label,i)=>{
+    const v=values[i]
+    const color=['?','N/A'].includes(v)?'':i===2?(v==='NO ROUTE'?'bad':'ok'):
+      ['UP','REACHABLE','PERMANENT','FOUND','RX'].includes(v)?'ok':
+      ['DOWN','FAILED','NOT FOUND','NO RX'].includes(v)?'bad':'warn'
+    return '<div class="layer">'+label+'<b class="'+color+'">'+esc(v)+'</b></div>'
+  })
+  return '<td>'+lines.join('')+'<small>'+esc(ip||'宛先未指定')+'</small><strong class="'+
+    (status==='OK'?'good':'warn')+'">'+esc(status)+'</strong></td>'
+}
 function draw({shells,links,events}){
   const count=shells.filter(x=>x.online).length
   const bad=links.filter(x=>x[2]!=='OK').length
   banner.className=bad||count<shells.length?'warn':'good'
-  banner.textContent=count+'/'+shells.length+' online · '+bad+' 経路未確認 · '+new Date().toLocaleTimeString()
+  banner.textContent=count+'/'+shells.length+' online · '+bad+' 方向で ROS 2 未確認 · '+new Date().toLocaleTimeString()
   const open=new Set([...document.querySelectorAll('details[open]')].map(x=>x.id))
   const scroll=$('section')?.scrollLeft||0
   const rows=shells.map(a=>'<tr><th>'+esc(a.name)+'</th>'+shells.map(b=>{
-    const state=links.find(([s,t])=>s===a.name&&t===b.name)?.[2]||'—'
-    return '<td class="'+(state==='OK'?'ok':['UNKNOWN','—'].includes(state)?'idle':'')+'">'+esc(state)+'</td>'
+    return cell(links.find(([s,t])=>s===a.name&&t===b.name))
   }).join('')+'</tr>')
   const cards=shells.map(d=>{
     const title=esc(d.name)
@@ -41,7 +60,7 @@ function draw({shells,links,events}){
     const routes=Object.entries(d.routes).map(([ip,r])=>ip+' ← '+(r?
       (r.prefsrc||'?')+' / '+r.dev+' / '+(r.gateway||'direct'):'経路取得失敗'))
     const config=Object.entries(d.env).map(([k,v])=>k+' = '+(v||'—'))
-    const extra=['host '+d.host+' · HTTP source '+d.ip,'parent PID '+d.shell+' · probe PID '+d.pid+' · pane '+(d.pane??'—'),
+    const extra=['UDP port '+(d.port??'—'),'host '+d.host+' · HTTP source '+d.ip,'parent PID '+d.shell+' · probe PID '+d.pid+' · pane '+(d.pane??'—'),
       ...config,'','IPv4 / mask',...d.addresses,'','OS route get (宛先 ← 送信元 / IF / GW)',...routes,
       'main routes / rules',JSON.stringify(d.table,null,2),JSON.stringify(d.rules,null,2),
       'Probe publishers: '+d.publishers.join(', '),'Nodes: '+d.nodes?.join(', '),'Topics: '+d.topics?.join(', ')]
@@ -52,6 +71,8 @@ function draw({shells,links,events}){
   const diff=new Set(shells.filter(d=>d.online).map(d=>d.rmw)).size>1
   main.innerHTML='<h2>送信 ↓ ／ 受信 →　·　2 Hz BEST EFFORT</h2><section><table><tr><th>TX ＼ RX</th>'+
     shells.map(d=>'<th>'+esc(d.name)+'</th>').join('')+'</tr>'+rows.join('')+'</table></section>'+
+    '<small>L1 送信NICのリンク ／ L2 次ホップの近隣状態 ／ L3 OSの出力NIC ／ L4 専用UDPの受信 ／ DDS 送信者の探索 ／ ROS 2 試験メッセージの受信<br>'+
+    'N/A 対象外 ／ ? 未計測・不明 ／ 下段はROS 2判定。UDP試験とDDSの実経路は独立です。</small><br>'+
     '<small>DOMAIN　ドメイン相違　／　NO DISCOVERY　送信者が見えない　／　NO RX　発見済み・受信なし　／　UNKNOWN　報告なし</small>'+
     (diff?'<div class="warn">RMW が異なります。通信の成否は受信結果で確認してください。</div>':'')+
     '<h2>シェルを選択して設定と経路を表示</h2>'+cards.join('')+'<h2>状態変化 · 最新40件</h2><section><pre>'+esc(events.join('\n'))+'</pre></section>'
