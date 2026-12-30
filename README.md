@@ -8,9 +8,26 @@ Ubuntu 24.04 / ROS 2 Jazzy 用。各シェルで起動した probe が相互に
 
 ## Ground PC から SSH で一括起動
 
-監視ソフトは Ground PC だけに配置する。以下の agx と mini は SSH config の
-Host 名の例。実際の接続先（例 `robot@192.168.1.233`）でもよい。
-両端末で ROS 2 アプリを通常どおり起動しておく。
+**監視ソフトのインストールは Ground PC だけでよい。** AGX と MiniPC では普段どおり
+ROS 2 アプリを起動しておく。Ground PC が SSH 経由で試験用の Python コードを送り、
+各端末上で起動中の ROS 2 ノードから設定を引き継いだ probe を一時的に実行する。
+元のノードの再起動や bringup スクリプトの変更は不要。
+
+### 接続確認
+
+Ground PC で次の2コマンドがどちらも終了コード 0 になることを確認する。
+`agx` と `mini` は `~/.ssh/config` の Host 名の例。実際の接続先
+（例 `robot@192.168.1.233`）に置き換えてもよい。
+
+```bash
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes agx true
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes mini true
+```
+
+この確認で分かるのは、対話なしでリモートコマンドを実行できること。
+ROS 2 の通信は起動後にマトリクスで確認する。
+
+### Ground PC での起動
 
 ```bash
 cd ~/ros2_shell_monitor
@@ -19,14 +36,17 @@ source /opt/ros/jazzy/setup.bash
 python3 monitor.py dashboard --local ground --ssh agx=agx --ssh mini=mini
 ```
 
-http://127.0.0.1:8765/ を開く。シェルの行に SSH / local と継承元 PID が表示される。
+`--ssh agx=agx` の左辺は画面上の名前、右辺は SSH 接続先。
+http://127.0.0.1:8765/ を開き、AGX と MiniPC の行で `SSH`、元 PID、Domain、RMW を確認する。
+3台とも `online` なら状態報告は成功。全組み合わせの ROS 2 通信が必要な場合は、
+送受信の全6方向が `OK` になることも確認する。
+
 Ground 自身の probe が不要なら `--local ground` は省略可。Ctrl+C で一括終了する。
 デモと併用するなら `--port 28766` など空いているポートを指定する。
 
 ### 起動条件と選び方
 
-- `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes agx true` が成功すること。
-  SSH鍵、既知ホスト、ユーザー、ポートなどは通常の OpenSSH 設定を使う。
+- SSH鍵、既知ホスト、ユーザー、ポートなどは通常の OpenSSH 設定を使う。
   端末上の Linux、/proc、pidfd_open、/usr/bin/python3（3.9以上）、
   rclpy、std_msgs、iproute2 が必要。SSH のコマンド実行を許可しておく。
   SSH ポート転送、sudo、相手へのファイル配置は不要。
