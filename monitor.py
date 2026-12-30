@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import socket
 import sqlite3
 import subprocess
@@ -78,6 +79,9 @@ def network(peers):
 
 
 def probe(args):
+    if args.stdio:
+        channel = os.fdopen(os.dup(1), "w", buffering=1)
+        os.dup2(2, 1)
     import rclpy
     from rclpy.executors import ExternalShutdownException
     from rclpy.qos import qos_profile_sensor_data
@@ -91,8 +95,13 @@ def probe(args):
                 shell=os.getppid(), pane=os.getenv("ZELLIJ_PANE_ID"), env=env,
                 domain=env["ROS_DOMAIN_ID"] or "0", rmw=env["RMW_IMPLEMENTATION"] or "default",
                 rx=[], publishers=[], error="ROS starting")
+    if args.stdio:
+        info["source_pid"] = os.getenv("ROSNET_PID")
+        connection = os.getenv("SSH_CONNECTION", "").split()
+        if len(connection) == 4:
+            info["ssh_client"], info["ssh_server"] = connection[0], connection[2]
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp.bind(("127.0.0.1" if args.server.is_loopback else "0.0.0.0", 0))
+    udp.bind(("127.0.0.1" if args.server.is_loopback and not args.stdio else "0.0.0.0", 0))
     udp.setblocking(False)
     info.update(port=udp.getsockname()[1], token=secrets.token_hex(16))
     stop = threading.Event()
@@ -103,6 +112,9 @@ def probe(args):
         online = None
         received = {}
         while not stop.is_set():
+            if args.stdio and "ROSNET_PIDFD" in os.environ:
+                if select.select([int(os.environ["ROSNET_PIDFD"])], [], [], 0)[0]:
+                    os._exit(0)
             info.update(network(args.peer))
             now = time.monotonic()
             received = {k: t for k, t in received.items() if now - t < 3}
@@ -116,21 +128,32 @@ def probe(args):
             snapshot = dict(info, udp=list(received))
             if not snapshot["error"] and time.monotonic() - snapshot.pop("tick", 0) > TIMEOUT:
                 snapshot["error"] = "ROS timer stalled"
-            request = urllib.request.Request(url, json.dumps(snapshot).encode(),
-                                             {"Content-Type": "application/json", "X-Key": KEY})
             try:
-                with opener.open(request, timeout=1) as response:
-                    targets = json.load(response)
+                if args.stdio:
+                    channel.write("ROSNET " + json.dumps(snapshot) + "\n")
+                    if not select.select([sys.stdin], [], [], 15)[0]:
+                        os._exit(0)
+                    line = sys.stdin.readline()
+                    if not line:
+                        os._exit(0)
+                    targets, args.peer = json.loads(line)
+                else:
+                    request = urllib.request.Request(url, json.dumps(snapshot).encode(),
+                                                     {"Content-Type": "application/json", "X-Key": KEY})
+                    with opener.open(request, timeout=1) as response:
+                        targets = json.load(response)
                 for ip, port in targets:
                     if ip in snapshot["routes"] and type(port) is int and 1024 <= port <= 65535:
                         try:
                             udp.sendto(("rosnet:" + info["token"]).encode(), (ip, port))
                         except OSError:
                             pass
-                if not online:
+                if not online and not args.stdio:
                     print(f"{args.name} reporting to {url}", flush=True)
                 online = True
             except (OSError, ValueError, TypeError) as exc:
+                if args.stdio:
+                    os._exit(1)
                 if online is not False:
                     print(exc, file=sys.stderr)
                 online = False
@@ -195,7 +218,7 @@ def probe(args):
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     except Exception as exc:
-        info["error"] = str(exc)[:500] or type(exc).__name__
+        info["error"] = type(exc).__name__ if args.stdio else str(exc)[:500] or type(exc).__name__
         print(info["error"], file=sys.stderr)
         stop.wait()
     finally:
@@ -253,7 +276,7 @@ def layers(a, b):
 
 def advice(a, b, status, path):
     if status == "UNKNOWN":
-        return "HTTP 報告なし " + ", ".join(d["name"] for d in (a, b) if not d["online"])
+        return "状態報告なし " + ", ".join(d["name"] for d in (a, b) if not d["online"])
     hints = []
     if path[0] == "DOWN":
         hints.append("送信 NIC のリンクを確認")
@@ -331,6 +354,73 @@ class Dashboard(ThreadingHTTPServer):
                 self.history = None
 
 
+def record(d, address):
+    if not isinstance(d, dict) or d.get("name") not in reports:
+        raise ValueError
+    if not all(isinstance(d.get(k), str) for k in ("error", "domain", "rmw", "host")):
+        raise ValueError
+    if not all(isinstance(d.get(k), list) for k in ("rx", "publishers", "addresses")):
+        raise ValueError
+    if not isinstance(d.get("env"), dict) or not isinstance(d.get("routes"), dict):
+        raise ValueError
+    if not all(isinstance(d.get(k, []), list) for k in ("ips", "udp", "nodes", "topics")):
+        raise ValueError
+    if not all(isinstance(v, str) for v in d["addresses"]):
+        raise ValueError
+    for field in ("loss", "rtt"):
+        if not isinstance(d.get(field, {}), dict) or not all(
+                type(v) in (int, float) and 0 <= v <= 10000 for v in d.get(field, {}).values()):
+            raise ValueError
+    if "token" in d and not re.fullmatch("[0-9a-f]{32}", d["token"]):
+        raise ValueError
+    if "port" in d and (type(d["port"]) is not int or not 1024 <= d["port"] <= 65535):
+        raise ValueError
+    if not isinstance(d.get("paths", {}), dict) or not all(
+            isinstance(path, list) and len(path) == 3 and all(isinstance(v, str) for v in path)
+            for path in d.get("paths", {}).values()):
+        raise ValueError
+    with lock:
+        reports[d["name"]] = dict(d, stamp=time.monotonic(), ip=address)
+        targets = []
+        for peer in reports.values():
+            if peer["name"] == d["name"] or not peer.get("port"):
+                continue
+            ip = destination(reports[d["name"]], peer)
+            if ip and time.monotonic() - peer["stamp"] < TIMEOUT:
+                targets.append((ip, peer["port"]))
+    return targets
+
+
+def managed_report(name, d):
+    if not isinstance(d, dict) or d.get("name") != name:
+        raise ValueError
+    remote = managed[name] is not None
+    d["transport"] = "SSH" if remote else "local"
+    if not remote:
+        d.pop("ssh_client", None)
+        d.pop("ssh_server", None)
+    address = d.get("ssh_server") if remote else "127.0.0.1"
+    targets = record(d, address)
+    peers = set()
+    with lock:
+        for other, host in managed.items():
+            if other == name:
+                continue
+            peer = reports[other].get("ssh_server") if host else d.get("ssh_client", "127.0.0.1")
+            try:
+                ip = ipaddress.IPv4Address(str(peer))
+            except ValueError:
+                continue
+            if not ip.is_multicast and not ip.is_unspecified and int(ip) != 0xffffffff:
+                peers.add(str(ip))
+    return targets, sorted(peers)
+
+
+def managed_failure(name, message):
+    with lock:
+        reports[name] = dict(name=name, launch_error=message)
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -366,41 +456,11 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= 131072:
                 raise ValueError
             d = json.loads(self.rfile.read(size))
-            if not isinstance(d, dict) or d.get("name") not in reports:
+            if not isinstance(d, dict) or d.get("name") in managed:
                 raise ValueError
-            if not all(isinstance(d.get(k), str) for k in ("error", "domain", "rmw", "host")):
-                raise ValueError
-            if not all(isinstance(d.get(k), list) for k in ("rx", "publishers", "addresses")):
-                raise ValueError
-            if not isinstance(d.get("env"), dict) or not isinstance(d.get("routes"), dict):
-                raise ValueError
-            if not all(isinstance(d.get(k, []), list) for k in ("ips", "udp", "nodes", "topics")):
-                raise ValueError
-            if not all(isinstance(v, str) for v in d["addresses"]):
-                raise ValueError
-            for field in ("loss", "rtt"):
-                if not isinstance(d.get(field, {}), dict) or not all(
-                        type(v) in (int, float) and 0 <= v <= 10000 for v in d.get(field, {}).values()):
-                    raise ValueError
-            if "token" in d and not re.fullmatch("[0-9a-f]{32}", d["token"]):
-                raise ValueError
-            if "port" in d and (type(d["port"]) is not int or not 1024 <= d["port"] <= 65535):
-                raise ValueError
-            if not isinstance(d.get("paths", {}), dict) or not all(
-                    isinstance(path, list) and len(path) == 3 and all(isinstance(v, str) for v in path)
-                    for path in d.get("paths", {}).values()):
-                raise ValueError
+            targets = record(d, self.client_address[0])
         except (ValueError, TypeError, RecursionError):
             return self.send_error(400)
-        with lock:
-            reports[d["name"]] = dict(d, stamp=time.monotonic(), ip=self.client_address[0])
-            targets = []
-            for peer in reports.values():
-                if peer["name"] == d["name"] or not peer.get("port"):
-                    continue
-                ip = destination(reports[d["name"]], peer)
-                if ip and time.monotonic() - peer["stamp"] < TIMEOUT:
-                    targets.append((ip, peer["port"]))
         self.reply(json.dumps(targets).encode(), "application/json")
 
 
@@ -415,10 +475,14 @@ if __name__ == "__main__":
     modes = parser.add_subparsers(dest="mode", required=True)
     agent = modes.add_parser("probe")
     agent.add_argument("name", type=label)
+    agent.add_argument("--stdio", action="store_true", help=argparse.SUPPRESS)
     agent.add_argument("--server", type=ipaddress.IPv4Address, default="127.0.0.1")
     agent.add_argument("--peer", type=ipaddress.IPv4Address, action="append", default=[])
     board = modes.add_parser("dashboard")
-    board.add_argument("names", nargs="+", type=label)
+    board.add_argument("names", nargs="*", type=label)
+    board.add_argument("--local", metavar="NAME[:PID]", help="launch locally with shell or PID settings")
+    board.add_argument("--ssh", action="append", default=[], metavar="NAME=[USER@]HOST[:PID]",
+                       help="launch over SSH using a running ROS process (repeatable)")
     board.add_argument("--bind", type=ipaddress.IPv4Address, default="127.0.0.1")
     board.add_argument("--history", type=Path)
     mesh = board.add_mutually_exclusive_group()
@@ -436,6 +500,7 @@ if __name__ == "__main__":
         else:
             if not args.bind.is_loopback and not KEY:
                 parser.error("set ROSNET_KEY before binding to LAN")
+            managed = {}
             reports = {name: dict(name=name) for name in args.names}
             lock = threading.Lock()
             last = {}
@@ -443,6 +508,26 @@ if __name__ == "__main__":
             observations = {}
             stop = threading.Event()
             tasks = []
+            if args.ssh or args.local:
+                from ssh_launch import manage, target
+                try:
+                    launches = [target(value) for value in args.ssh]
+                    if args.local:
+                        name, _, pid = args.local.partition(":")
+                        if ":" in args.local and not re.fullmatch("[1-9][0-9]*", pid):
+                            raise ValueError("expected NAME[:PID]")
+                        launches.append((label(name), None, pid or "shell"))
+                except ValueError:
+                    parser.error("use --local NAME[:PID] or --ssh NAME=[USER@]HOST[:PID]")
+                for name, host, pid in launches:
+                    if name in managed:
+                        parser.error(f"duplicate managed name {name}")
+                    reports.setdefault(name, dict(name=name))
+                    managed[name] = host
+                    tasks.append(threading.Thread(target=manage, daemon=True,
+                        args=(name, host, pid, ENV, managed_report, managed_failure, stop)))
+            if not reports:
+                parser.error("specify a shell name, --local or --ssh")
             if args.deco_demo:
                 observations["deco"] = json.loads(Path(__file__).with_name("deco_demo.json").read_text())
             if args.deco:
@@ -480,7 +565,7 @@ if __name__ == "__main__":
                 finally:
                     stop.set()
                     for task in tasks:
-                        task.join(timeout=1)
+                        task.join(timeout=3)
                     if server.history:
                         server.history.close()
     except KeyboardInterrupt:

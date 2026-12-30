@@ -149,16 +149,16 @@ function draw({shells,links,events,rtps,deco,history_error}){
   }).join('')+'</tr>')
   const cards=shells.map(d=>{
     const title=esc(d.name)
-    if(!d.online)return '<section><b>'+title+'</b> · '+(d.host?'OFFLINE':'WAIT')+'</section>'
+    if(!d.online)return '<section><b>'+title+'</b> · '+(d.host?'OFFLINE':'WAIT')+' <span class="warn">'+esc(d.launch_error||'')+'</span></section>'
     const routes=Object.entries(d.routes).map(([ip,r])=>ip+' ← '+(r?
       (r.prefsrc||'?')+' / '+r.dev+' / '+(r.gateway||'direct'):'経路取得失敗'))
     const config=Object.entries(d.env).map(([k,v])=>k+' = '+(v||'—'))
-    const extra=['UDP port '+(d.port??'—'),'host '+d.host+' · HTTP source '+d.ip,'parent PID '+d.shell+' · probe PID '+d.pid+' · pane '+(d.pane??'—'),
+    const extra=['UDP port '+(d.port??'—'),'host '+d.host+' · '+(d.transport||'HTTP')+' '+(d.ip||'—'),'parent PID '+d.shell+' · probe PID '+d.pid+' · pane '+(d.pane??'—'),
       ...config,'','IPv4 / mask',...d.addresses,'','OS route get (宛先 ← 送信元 / IF / GW)',...routes,
       'main routes / rules',JSON.stringify(d.table,null,2),JSON.stringify(d.rules,null,2),
       'Probe publishers: '+d.publishers.join(', '),'Nodes: '+d.nodes?.join(', '),'Topics: '+d.topics?.join(', ')]
     return '<details id="s_'+title+'" '+(open.has('s_'+d.name)?'open':'')+'><summary><b>▸ '+title+
-      '</b><span>Domain '+esc(d.domain)+' · '+esc(d.rmw)+'</span><small>'+esc(d.addresses.find(x=>!x.startsWith('lo '))||d.ip)+'</small>'+
+      '</b><span>Domain '+esc(d.domain)+' · '+esc(d.rmw)+(d.transport?' · '+esc(d.transport):'')+(d.source_pid?' · 元PID '+esc(d.source_pid):'')+'</span><small>'+esc(d.addresses.find(x=>!x.startsWith('lo '))||d.ip)+'</small>'+
       (d.error?'<span class="warn">'+esc(d.error)+'</span>':'')+'</summary><pre>'+esc(extra.join('\n'))+'</pre></details>'
   })
   const diff=new Set(shells.filter(d=>d.online).map(d=>d.rmw)).size>1

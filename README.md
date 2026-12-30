@@ -2,9 +2,61 @@
 
 Ubuntu 24.04 / ROS 2 Jazzy 用。各シェルで起動した probe が相互に
 `/ros2_shell_monitor/probe` (std_msgs/String、2 Hz、Best Effort、Volatile)
-を送受信し、独立した HTTP で状態を報告する。画面は約1秒ごとに更新。
+を送受信し、SSH の標準入出力または HTTP で状態を報告する。画面は約1秒ごとに更新。
 基本機能の Web サーバーは Python 3 標準ライブラリのみ。probe は rclpy、std_msgs、iproute2 が必要。
 デモでは Zellij と rmw_cyclonedds_cpp、rmw_fastrtps_cpp の両方を使う。
+
+## Ground PC から SSH で一括起動
+
+監視ソフトは Ground PC だけに配置する。以下の agx と mini は SSH config の
+Host 名の例。実際の接続先（例 `robot@192.168.1.233`）でもよい。
+両端末で ROS 2 アプリを通常どおり起動しておく。
+
+```bash
+cd ~/ros2_shell_monitor
+source /opt/ros/jazzy/setup.bash
+# Ground で普段使う Domain、RMW、DDS 設定をこのシェルで有効にする
+python3 monitor.py dashboard --local ground --ssh agx=agx --ssh mini=mini
+```
+
+http://127.0.0.1:8765/ を開く。シェルの行に SSH / local と継承元 PID が表示される。
+Ground 自身の probe が不要なら `--local ground` は省略可。Ctrl+C で一括終了する。
+デモと併用するなら `--port 28766` など空いているポートを指定する。
+
+### 起動条件と選び方
+
+- `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes agx true` が成功すること。
+  SSH鍵、既知ホスト、ユーザー、ポートなどは通常の OpenSSH 設定を使う。
+  端末上の Linux、/proc、pidfd_open、/usr/bin/python3（3.9以上）、
+  rclpy、std_msgs、iproute2 が必要。SSH のコマンド実行を許可しておく。
+  SSH ポート転送、sudo、相手へのファイル配置は不要。
+- PID 省略時は SSH ユーザー自身の読み取り可能なプロセスのうち librcl.so を
+  ロードしたものを探す。継承対象の設定が同じなら最小 PID を使用。
+  設定が複数なら候補 PID を画面に表示して待つ。別ユーザーのサービスや
+  コンテナ内の別名前空間は対象外。launch 親より実際のノードを選ぶ。
+- `--local ground` は現在のシェル環境を利用する。起動スクリプト内で
+  設定している場合は Ground も含めて PID を明示できる。次は例。
+
+```bash
+python3 monitor.py dashboard --local ground:1234 \
+  --ssh agx=robot@192.168.1.233:5678 --ssh mini=mini:9012
+```
+
+- 起動時に対象端末内で /proc/PID/environ から monitor.py の ENV と
+  ros_environment.py の RUNTIME に列挙した変数のみを選ぶ。ROS、DDS、探索設定と
+  AMENT_PREFIX_PATH、PYTHONPATH、LD_LIBRARY_PATH 等を継承し、対象の作業ディレクトリで
+  別の probe を起動する。ライブラリ検索パスも使うため信頼できる自分のプロセスに限る。
+  環境全体や RUNTIME の値は送信しない。画面には許可した ROS 設定、IP、経路、
+  ノード名などが出る。プロセス内部で変更された値やプログラム独自の設定は再現できない。
+- SSH 切断や元 PID 終了時は probe を停止し、約5秒後に再試行する。
+  自動選択は再探索、明示 PID は同じ番号を再確認する。番号が変わった場合は再指定する。
+  起動できない場合は Ground 端末の標準エラーと画面の WAIT 表示を確認する。
+- 状態報告には SSH を使い、HTTP サーバーは初期設定で Ground の localhost だけで待ち受ける。
+  UDP 試験と ROS 2 は端末間で直接通信する。管理対象間の試験先は SSH_CONNECTION の
+  IPv4 から求める。踏み台、NAT、IPv6、ROS 用の別 NIC では L1〜L4 が未計測になったり、
+  想定外の経路を示したりする。特定の IPv4 を試す場合は下記の手動方式を使う。
+  Quest で閲覧する場合は Ground 側だけ ROSNET_KEY を設定し、dashboard に
+  `--bind <GroundのLANアドレス>` を追加する。
 
 ## 1台で試す
 
@@ -49,6 +101,9 @@ RMW だけを変えて比較するには、上の mini を停止し
 cd ~/ros2_shell_monitor
 source /opt/ros/jazzy/setup.bash
 python3 -B test_monitor.py
+python3 -B test_ssh.py  # 元PIDの設定継承と終了をローカルで確認
+# 同一ユーザーで 127.0.0.1 への BatchMode SSH が通る場合
+python3 -B test_ssh.py --localhost-ssh
 python3 -B test_observations.py  # tcpdump が必要。キャプチャ権限は不要
 ```
 
@@ -56,7 +111,7 @@ python3 -B test_observations.py  # tcpdump が必要。キャプチャ権限は�
 正常、停止、Domain 相違、復旧の順に PASS OK / UNKNOWN / DOMAIN / OK が出る。
 片方向受信、探索未成立の判定は固定データでも検査する。
 
-## 実際のシェルで使う
+## 手動で各シェルに配置する場合（HTTP）
 
 サーバー側で監視する名前を列挙する（英数字と _、24文字以内）。
 
@@ -83,7 +138,7 @@ kill "$probe_pid"
 最後の exec ros2 launch の直前と同じ環境で probe を起動する。
 試す際はスクリプトのコピーでパス解決に注意し、終了時に probe も停止する。
 
-## 複数PC・Quest ブラウザ
+## 手動 HTTP 方式の複数PC・Quest ブラウザ
 
 信頼できる隔離 LAN 限定。HTTP は平文で、キーとホスト・経路・ノード情報が流れる。
 インターネットには公開しない。キーはこの試験専用の英数字を使い、
