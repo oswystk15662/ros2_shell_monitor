@@ -1,0 +1,11 @@
+{
+  "demo": true, "cpu": 18, "memory": 46,
+  "devices": [
+    {"name": "Ground", "model": "BE25", "ip": "192.0.2.1", "mac": "02:00:00:00:00:01", "role": "gateway", "status": "online", "firmware": "demo", "signal": ["—","—","—"]},
+    {"name": "Vessel", "model": "X50-Outdoor", "ip": "192.0.2.2", "mac": "02:00:00:00:00:02", "role": "satellite", "status": "online", "firmware": "demo", "signal": ["2","3","—"]}
+  ],
+  "clients": [
+    {"ip": "192.0.2.10", "type": "wired", "via": "02:00:00:00:00:01", "online": true},
+    {"ip": "192.0.2.20", "type": "5GHz", "via": "02:00:00:00:00:02", "online": true}
+  ]
+}

@@ -2,12 +2,14 @@
 import json
 import os
 import socket
+import sqlite3
+import tempfile
 import subprocess
 import sys
 import time
 from urllib.request import urlopen
 
-from monitor import diagnose, layers
+from monitor import advice, diagnose, layers, gap_percent
 
 a = dict(name="a", online=True, domain="81", error="", publishers=[], rx=["b"])
 b = dict(name="b", online=True, domain="81", error="", publishers=["a"], rx=[])
@@ -25,10 +27,17 @@ assert layers(local, remote)[:4] == ["?", "?", "NO ROUTE", "NO RX"]
 local["paths"] = {"192.0.2.1": ["UP", "STALE", "eth0"]}
 assert layers(local, remote)[:3] == ["UP", "STALE", "eth0"]
 
+assert gap_percent([1, 3, 4]) == 25
+assert gap_percent([1, 3, 2, 3]) == 0
+assert "LOCALHOST" in advice(dict(a,host="a",env={"ROS_LOCALHOST_ONLY":"1"}),
+                             dict(b,host="b",env={}), "NO DISCOVERY", ["?"]*6)
+
 with socket.socket() as sock:
     sock.bind(("127.0.0.1", 0))
     port = str(sock.getsockname()[1])
 processes = []
+tmp = tempfile.TemporaryDirectory()
+history = tmp.name + "/events.sqlite"
 
 
 def start(*args, domain="81"):
@@ -56,13 +65,18 @@ def expect(status):
                 for link in data["links"]:
                     assert link[3][:3] == ["N/A", "N/A", "lo"]
                     assert link[3][5] == ("RX" if status == "OK" else "NO RX")
+            if status == "OK" and any(x[6].get("rtt") is None or x[6].get("loss") is None for x in data["links"]):
+                continue
+            if status == "DOMAIN":
+                assert all("Domain" in x[5] for x in data["links"])
+            assert data["deco"]["demo"]
             print("PASS", status, flush=True)
             return data["shells"]
     raise AssertionError(data["links"])
 
 
 try:
-    start("dashboard", "ground", "agx")
+    start("dashboard", "ground", "agx", "--history", history, "--deco-demo")
     start("probe", "ground", "--peer", "127.0.0.1")
     agx = start("probe", "agx", "--peer", "127.0.0.1")
     ground, _ = expect("OK")
@@ -77,8 +91,12 @@ try:
     agx.wait(timeout=5)
     start("probe", "agx", "--peer", "127.0.0.1")
     expect("OK")
+    with sqlite3.connect(history) as db:
+        assert db.execute("SELECT count(*) FROM rosnet_events WHERE message LIKE '%DOMAIN%'").fetchone()[0] >= 2
+    db.close()
 finally:
     for proc in reversed(processes):
         if proc.poll() is None:
             proc.terminate()
             proc.wait(timeout=5)
+    tmp.cleanup()

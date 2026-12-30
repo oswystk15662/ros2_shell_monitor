@@ -1,7 +1,7 @@
 layout {
     pane split_direction="vertical" {
         pane name="Dashboard" command="bash" {
-            args "demo.sh" "dashboard"
+            args "demo.sh" "dashboard" "--deco-demo"
         }
         pane name="Ground" command="bash" {
             args "demo.sh" "ground"

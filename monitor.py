@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -137,6 +138,10 @@ def probe(args):
 
     threading.Thread(target=send, daemon=True).start()
     seen = {}
+    sent = {}
+    samples = {}
+    echoes = {}
+    seq = 0
     try:
         rclpy.init(args=[])
         identity = args.name + "_" + info["token"]
@@ -146,17 +151,38 @@ def probe(args):
                     tick=time.monotonic(), error="")
 
         def receive(msg):
-            if msg.data != identity and re.fullmatch(r"[A-Za-z0-9_]{1,24}_[0-9a-f]{32}", msg.data):
-                seen[msg.data] = time.monotonic()
+            parts = msg.data.split(":")
+            if len(parts) not in (2, 3) or not re.fullmatch(r"[0-9]{1,15}", parts[1]):
+                return
+            peer, number = parts[0], int(parts[1])
+            if peer == identity or not re.fullmatch(r"[A-Za-z0-9_]{1,24}_[0-9a-f]{32}", peer):
+                return
+            now = time.monotonic()
+            if len(parts) == 3:
+                if parts[2] == identity and number in sent:
+                    echoes[peer] = (now, round(1000 * (now - sent[number]), 2))
+                return
+            pub.publish(String(data=f"{identity}:{number}:{peer}"))
+            seen[peer] = now
+            samples.setdefault(peer, deque(maxlen=60)).append(number)
 
         node.create_subscription(String, TOPIC, receive, qos_profile_sensor_data)
 
         def tick():
-            pub.publish(String(data=identity))
+            nonlocal seq
             now = time.monotonic()
+            seq += 1
+            sent[seq] = now
+            sent.pop(seq - 5, None)
+            pub.publish(String(data=f"{identity}:{seq}"))
             for peer in list(seen):
                 if now - seen[peer] >= 2.5:
-                    del seen[peer]
+                    del seen[peer], samples[peer]
+            for peer in list(echoes):
+                if now - echoes[peer][0] >= 2.5:
+                    del echoes[peer]
+            info.update(rtt={k: v[1] for k, v in echoes.items()},
+                        loss={k: gap_percent(v) for k, v in samples.items() if len(v) >= 2})
             info.update(tick=now, rx=list(seen), publishers=[
                 p.node_name.removeprefix("shell_probe_")
                 for p in node.get_publishers_info_by_topic(TOPIC)
@@ -175,6 +201,10 @@ def probe(args):
     finally:
         stop.set()
         rclpy.try_shutdown()
+
+
+def gap_percent(numbers):
+    return round(100 * (1 - len(set(numbers)) / (max(numbers) - min(numbers) + 1)), 1)
 
 
 def observed(a, b, field):
@@ -221,6 +251,86 @@ def layers(a, b):
     return values
 
 
+def advice(a, b, status, path):
+    if status == "UNKNOWN":
+        return "HTTP 報告なし " + ", ".join(d["name"] for d in (a, b) if not d["online"])
+    hints = []
+    if path[0] == "DOWN":
+        hints.append("送信 NIC のリンクを確認")
+    if path[1] == "FAILED":
+        hints.append("次ホップの ARP 解決失敗")
+    if path[2] == "NO ROUTE":
+        hints.append("宛先への OS 経路を確認")
+    if path[3] == "NO RX":
+        hints.append("専用 UDP の宛先と受信ポートを確認")
+    if status == "DOMAIN":
+        hints.append(f"Domain {a['domain']} → {b['domain']} を揃える")
+    elif status == "ROS ERROR":
+        hints.append("probe の ROS 初期化とタイマーを確認")
+    elif status == "NO RX":
+        hints.append("探索済み。送信停止、DDS のデータ経路と QoS を確認")
+    elif status == "NO DISCOVERY":
+        for d in (a, b):
+            env = d["env"]
+            if env.get("ROS_AUTOMATIC_DISCOVERY_RANGE") == "OFF":
+                hints.append(d["name"] + " で自動探索 OFF")
+            elif a["host"] != b["host"] and (env.get("ROS_LOCALHOST_ONLY") == "1" or
+                    env.get("ROS_AUTOMATIC_DISCOVERY_RANGE") == "LOCALHOST"):
+                hints.append(d["name"] + " の LOCALHOST 設定と静的 peer を確認")
+        if path[3] == "RX":
+            hints.append("UDP 受信あり。DDS の NIC、探索範囲、マルチキャストを確認")
+        else:
+            hints.append("探索用の NIC と静的 peer を確認")
+    return " ／ ".join(hints)
+
+
+def snapshot():
+    now = time.monotonic()
+    shells = [dict(d, online=now - d.get("stamp", -TIMEOUT) < TIMEOUT) for d in reports.values()]
+    links = []
+    for a in shells:
+        for b in shells:
+            if a is b:
+                continue
+            status = diagnose(a, b)
+            path = layers(a, b)
+            quality = {}
+            if status == "OK":
+                src = a["name"] + "_" + a.get("token", "")
+                dst = b["name"] + "_" + b.get("token", "")
+                quality = dict(rtt=a.get("rtt", {}).get(dst), loss=b.get("loss", {}).get(src))
+            links.append([a["name"], b["name"], status, path, destination(a, b),
+                          advice(a, b, status, path), quality])
+    return shells, links
+
+
+def collect_events(db):
+    _, links = snapshot()
+    changed = []
+    for src, dst, status, path, *_ in links:
+        pair = (src, dst)
+        if last.get(pair) != (status, path):
+            msg = f"{time.strftime('%Y-%m-%d %T')}  {src} → {dst}  {status}  {' / '.join(path)}"
+            events.appendleft(msg)
+            changed.append((msg,))
+            last[pair] = (status, path)
+    if changed and db:
+        with db:
+            db.executemany("INSERT INTO rosnet_events(message) VALUES (?)", changed)
+            db.execute("DELETE FROM rosnet_events WHERE rowid <= (SELECT max(rowid) - 10000 FROM rosnet_events)")
+
+
+class Dashboard(ThreadingHTTPServer):
+    def service_actions(self):
+        with lock:
+            try:
+                collect_events(self.history)
+            except sqlite3.Error as exc:
+                observations["history_error"] = str(exc)
+                self.history.close()
+                self.history = None
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -241,21 +351,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized():
             return self.send_error(403)
         with lock:
-            now = time.monotonic()
-            shells = [dict(d, online=now - d.get("stamp", -TIMEOUT) < TIMEOUT)
-                      for d in reports.values()]
-            links = []
-            for a in shells:
-                for b in shells:
-                    if a is b:
-                        continue
-                    pair = (a["name"], b["name"])
-                    status = diagnose(a, b)
-                    links.append([*pair, status, layers(a, b), destination(a, b)])
-                    if last.get(pair) != status:
-                        events.appendleft(f"{time.strftime('%T')}  {pair[0]} → {pair[1]}  {status}")
-                        last[pair] = status
-            data = json.dumps(dict(shells=shells, links=links, events=list(events))).encode()
+            shells, links = snapshot()
+            data = json.dumps(dict(shells=shells, links=links, events=list(events), **observations)).encode()
         self.reply(data, "application/json")
 
     def authorized(self):
@@ -277,8 +374,14 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
             if not isinstance(d.get("env"), dict) or not isinstance(d.get("routes"), dict):
                 raise ValueError
-            if not all(isinstance(d.get(k, []), list) for k in ("ips", "udp")):
+            if not all(isinstance(d.get(k, []), list) for k in ("ips", "udp", "nodes", "topics")):
                 raise ValueError
+            if not all(isinstance(v, str) for v in d["addresses"]):
+                raise ValueError
+            for field in ("loss", "rtt"):
+                if not isinstance(d.get(field, {}), dict) or not all(
+                        type(v) in (int, float) and 0 <= v <= 10000 for v in d.get(field, {}).values()):
+                    raise ValueError
             if "token" in d and not re.fullmatch("[0-9a-f]{32}", d["token"]):
                 raise ValueError
             if "port" in d and (type(d["port"]) is not int or not 1024 <= d["port"] <= 65535):
@@ -317,6 +420,13 @@ if __name__ == "__main__":
     board = modes.add_parser("dashboard")
     board.add_argument("names", nargs="+", type=label)
     board.add_argument("--bind", type=ipaddress.IPv4Address, default="127.0.0.1")
+    board.add_argument("--history", type=Path)
+    mesh = board.add_mutually_exclusive_group()
+    mesh.add_argument("--deco", type=ipaddress.IPv4Address)
+    mesh.add_argument("--deco-demo", action="store_true")
+    capture = board.add_mutually_exclusive_group()
+    capture.add_argument("--rtps-file", type=Path)
+    capture.add_argument("--rtps-interface")
     for mode in (agent, board):
         mode.add_argument("--port", type=int, default=PORT)
     args = parser.parse_args()
@@ -330,8 +440,48 @@ if __name__ == "__main__":
             lock = threading.Lock()
             last = {}
             events = deque(maxlen=40)
-            with ThreadingHTTPServer((str(args.bind), args.port), Handler) as server:
+            observations = {}
+            stop = threading.Event()
+            tasks = []
+            if args.deco_demo:
+                observations["deco"] = json.loads(Path(__file__).with_name("deco_demo.json").read_text())
+            if args.deco:
+                from getpass import getpass
+                from observations import poll_deco
+                try:
+                    import tplink_deco_api
+                except ImportError:
+                    parser.error("install tplink-deco-api==1.2.2 for --deco")
+                if not args.deco.is_private or args.deco.is_loopback or args.deco.is_unspecified:
+                    parser.error("use the local Deco LAN address")
+                print("Deco SDK does not verify server certificates. Use only on an isolated trusted LAN.", file=sys.stderr)
+                password = getpass("Deco password: ")
+                if not password:
+                    parser.error("empty password")
+                observations["deco"] = dict(pending=True)
+                tasks.append(threading.Thread(target=poll_deco, args=(args.deco, password, observations, stop), daemon=True))
+            if args.rtps_interface or args.rtps_file:
+                from observations import rtps
+                tasks.append(threading.Thread(target=rtps, args=(args.rtps_interface or args.rtps_file,
+                                              bool(args.rtps_file), observations, stop), daemon=True))
+            with Dashboard((str(args.bind), args.port), Handler) as server:
+                server.history = None
+                if args.history:
+                    args.history.touch(mode=0o600, exist_ok=True)
+                    server.history = sqlite3.connect(args.history)
+                    server.history.execute("CREATE TABLE IF NOT EXISTS rosnet_events(message TEXT NOT NULL)")
+                    events.extend(row[0] for row in server.history.execute(
+                        "SELECT message FROM rosnet_events ORDER BY rowid DESC LIMIT 40"))
+                for task in tasks:
+                    task.start()
                 print(f"http://{args.bind}:{args.port}/", flush=True)
-                server.serve_forever()
+                try:
+                    server.serve_forever()
+                finally:
+                    stop.set()
+                    for task in tasks:
+                        task.join(timeout=1)
+                    if server.history:
+                        server.history.close()
     except KeyboardInterrupt:
         pass
