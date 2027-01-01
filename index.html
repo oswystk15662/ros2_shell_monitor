@@ -56,7 +56,7 @@ function readQuestKey(){
   const params=new URLSearchParams(location.hash.slice(7))
   history.replaceState(null,'','#panel')
   const scanned=params.get('key')
-  if(scanned && /^[0-9a-f]{12}$/.test(scanned)){
+  if(scanned && /^[!-~]{1,128}$/.test(scanned)){
     key=scanned
     document.body.classList.add('quest')
   }

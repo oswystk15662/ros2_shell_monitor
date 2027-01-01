@@ -75,8 +75,27 @@ python3 monitor.py dashboard --local ground:1234 \
   UDP 試験と ROS 2 は端末間で直接通信する。管理対象間の試験先は SSH_CONNECTION の
   IPv4 から求める。踏み台、NAT、IPv6、ROS 用の別 NIC では L1〜L4 が未計測になったり、
   想定外の経路を示したりする。試験する IPv4 は下記の `--probe-ip` で指定できる。
-  Quest で閲覧する場合は Ground 側だけ ROSNET_KEY を設定し、dashboard に
-  `--bind <GroundのLANアドレス>` を追加する。
+  Quest で同じ画面を開くには `--quest <GroundのLANアドレス>` を追加する。
+
+### 通常の dashboard を Quest 3S でも見る
+
+信頼できる隔離 LAN で使う。HTTP は平文で、QR コードにはアクセスキーが含まれる。
+端末の出力やスクリーンショットを共有しない。
+
+```bash
+python3 monitor.py dashboard --local ground --ssh agx=ibo@ibo-agx-orin \
+  --probe-ip ground=192.168.1.1 --probe-ip agx=192.168.1.5 \
+  --quest 192.168.1.1 --history ./deco_test.sqlite
+```
+
+Ground の端末に表示された QR コードを Quest で読み取ると、拡大パネルが開く。
+PC では先頭の URL を開き、同じキーを入力する。
+`ROSNET_KEY` が未設定なら起動時に生成して表示する。設定済みならその値を使う。
+QR コードの生成には Ground の `/usr/bin/python3 -I` から利用できる OpenCV の
+`QRCodeEncoder_create` が必要。生成できない場合は Quest にも URL とキーを手入力する。
+
+`--quest` と `--bind` は併用できない。`--quest` は Domain ID、RMW、DDS の経路を変更しない。
+AGX に監視対象の ROS 2 プロセスがない場合は、次の例のように `--ssh-init` を追加する。
 
 ### SSH の再接続時に試験用 probe を作り直す
 

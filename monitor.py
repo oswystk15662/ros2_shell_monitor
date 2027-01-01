@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 PORT = 8765
@@ -492,7 +493,10 @@ if __name__ == "__main__":
                        help="run Bash setup on each SSH connection instead of inheriting a ROS PID")
     board.add_argument("--probe-ip", action="append", default=[], metavar="NAME=IP",
                        help="test this managed shell's IPv4 instead of its SSH address")
-    board.add_argument("--bind", type=ipaddress.IPv4Address, default="127.0.0.1")
+    listen = board.add_mutually_exclusive_group()
+    listen.add_argument("--bind", type=ipaddress.IPv4Address, default="127.0.0.1")
+    listen.add_argument("--quest", type=ipaddress.IPv4Address, metavar="LAN_IP",
+                        help="bind to a LAN address and print a Quest panel QR code with access key")
     board.add_argument("--history", type=Path)
     mesh = board.add_mutually_exclusive_group()
     mesh.add_argument("--deco", type=ipaddress.IPv4Address)
@@ -507,6 +511,13 @@ if __name__ == "__main__":
         if args.mode == "probe":
             probe(args)
         else:
+            if args.quest:
+                args.bind = args.quest
+                if not args.bind.is_private or args.bind.is_loopback or args.bind.is_reserved or args.bind.is_unspecified:
+                    parser.error("--quest requires a private LAN IPv4 address")
+                if KEY and not re.fullmatch(r"[!-~]{1,128}", KEY):
+                    parser.error("--quest expects a printable ASCII ROSNET_KEY without spaces (max 128)")
+                KEY = KEY or secrets.token_hex(16)
             if not args.bind.is_loopback and not KEY:
                 parser.error("set ROSNET_KEY before binding to LAN")
             managed = {}
@@ -582,7 +593,19 @@ if __name__ == "__main__":
                         "SELECT message FROM rosnet_events ORDER BY rowid DESC LIMIT 40"))
                 for task in tasks:
                     task.start()
-                print(f"http://{args.bind}:{args.port}/", flush=True)
+                url = f"http://{args.bind}:{server.server_port}/"
+                print(url, flush=True)
+                if args.quest:
+                    print(f"Quest  {url}#panel", flush=True)
+                    if not os.getenv("ROSNET_KEY"):
+                        print("ROSNET_KEY", KEY, flush=True)
+                    try:
+                        # Isolate system OpenCV from the ROS shell's Python packages.
+                        subprocess.run(["/usr/bin/python3", "-I", Path(__file__).with_name("quest_qr.py")],
+                                       input=url + "#panel?key=" + urllib.parse.quote(KEY, safe=""),
+                                       text=True, check=True, timeout=8, stderr=subprocess.DEVNULL)
+                    except (OSError, subprocess.SubprocessError):
+                        print("QRコードを生成できません。Questで上記のURLを開き、ROSNET_KEYを入力してください。", file=sys.stderr)
                 try:
                     server.serve_forever()
                 finally:
