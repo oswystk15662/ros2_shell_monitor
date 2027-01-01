@@ -35,6 +35,11 @@ select{margin-left:auto;max-width:100%}
 .panel nav button{padding:10px}.panel select{margin:0;width:100%}
 .panel .layers{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:3px}
 
+.quest.panel{max-width:820px;font-size:clamp(19px,3.5vw,26px)}
+.quest.panel :is(.layer,.layer b,small,pre,h2,summary b){font-size:.9em}
+.quest.panel .layers{grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:8px}
+.quest.panel .layer{flex-wrap:wrap}
+.quest.panel :is(input,button,select){font:inherit;max-width:100%;min-height:56px}
 </style>
 <header><h1>ROS 2 · Shell Monitor</h1><b id="status">接続中</b></header>
 <form hidden><input type="password" placeholder="ROSNET_KEY" required> <button>接続</button></form>
@@ -46,6 +51,24 @@ const $=s=>document.querySelector(s)
 const esc=v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
 const main=$('main'), banner=$('#status'), form=$('form')
 let key='', busy=false
+function readQuestKey(){
+  if(!location.hash.startsWith('#panel?'))return
+  const params=new URLSearchParams(location.hash.slice(7))
+  history.replaceState(null,'','#panel')
+  const scanned=params.get('key')
+  if(scanned && /^[0-9a-f]{12}$/.test(scanned)){
+    key=scanned
+    document.body.classList.add('quest')
+  }
+}
+readQuestKey()
+window.addEventListener('hashchange',()=>{
+  if(!location.hash.startsWith('#panel?'))return
+  readQuestKey()
+  view='panel'
+  update()
+  refresh()
+})
 form.onsubmit=e=>{e.preventDefault();key=$('input').value;refresh()}
 const buttons=[...document.querySelectorAll('nav button')]
 const select=$('select')
